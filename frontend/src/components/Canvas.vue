@@ -1,7 +1,8 @@
 <template>
-  <div class="canvas-wrap" @wheel.prevent="handleWheel" @click.self="onCanvasClick">
+  <div class="canvas-wrap" ref="canvasWrapRef" @wheel.prevent="handleWheel" @click.self="onCanvasClick">
     <div
       class="canvas-stage"
+      ref="canvasStageRef"
       :style="stageStyle"
       @dragover.prevent
       @drop="onDrop"
@@ -10,6 +11,7 @@
     >
       <div
         class="canvas-inner"
+        ref="canvasInnerRef"
         :style="innerStyle"
       >
         <div class="grid-bg" :style="gridStyle" />
@@ -33,7 +35,7 @@
       <ul
         v-show="contextMenu.show"
         class="ctx-menu"
-        :style="{ left: contextMenu.x + 'px', top: contextMenu.y + 'px' }"
+        :style="contextMenuStyle"
         @contextmenu.prevent
       >
         <li @click="ctxCopy">复制组件到剪贴板</li>
@@ -56,19 +58,46 @@ import { ElMessage } from 'element-plus'
 const store = useEditorStore()
 const pendingPasteAt = inject('pendingPasteAt', ref(null))
 
+const canvasWrapRef = ref(null)
+const canvasStageRef = ref(null)
+const canvasInnerRef = ref(null)
+
 const contextMenu = ref({ show: false, x: 0, y: 0, canvasX: 0, canvasY: 0 })
 
-function closeContextMenu() {
+const contextMenuStyle = computed(() => {
+  let left = contextMenu.value.x
+  let top = contextMenu.value.y
+  const menuW = 220
+  const menuH = 200
+  if (left + menuW > window.innerWidth) {
+    left = Math.max(0, window.innerWidth - menuW - 8)
+  }
+  if (top + menuH > window.innerHeight) {
+    top = Math.max(0, window.innerHeight - menuH - 8)
+  }
+  return {
+    left: left + 'px',
+    top: top + 'px'
+  }
+})
+
+function handleCloseContextMenu() {
   contextMenu.value.show = false
 }
 
+function handleScrollClose() {
+  if (contextMenu.value.show) handleCloseContextMenu()
+}
+
 onMounted(() => {
-  window.addEventListener('click', closeContextMenu)
-  window.addEventListener('scroll', closeContextMenu, true)
+  window.addEventListener('click', handleCloseContextMenu)
+  window.addEventListener('scroll', handleScrollClose, true)
+  window.addEventListener('resize', handleCloseContextMenu)
 })
 onBeforeUnmount(() => {
-  window.removeEventListener('click', closeContextMenu)
-  window.removeEventListener('scroll', closeContextMenu, true)
+  window.removeEventListener('click', handleCloseContextMenu)
+  window.removeEventListener('scroll', handleScrollClose, true)
+  window.removeEventListener('resize', handleCloseContextMenu)
 })
 
 function formatError(reason, message) {
@@ -91,16 +120,24 @@ function formatError(reason, message) {
 }
 
 function onCanvasContextMenu(e) {
-  const stage = e.currentTarget.querySelector('.canvas-stage')
-  const stageRect = stage.getBoundingClientRect()
-  const x = (e.clientX - stageRect.left) / store.scale
-  const y = (e.clientY - stageRect.top) / store.scale
-  contextMenu.value = { show: true, x: e.clientX, y: e.clientY, canvasX: x, canvasY: y }
+  const stageEl = canvasStageRef.value || e.currentTarget
+  if (!stageEl) return
+  const rect = stageEl.getBoundingClientRect()
+  const canvasX = (e.clientX - rect.left) / store.scale
+  const canvasY = (e.clientY - rect.top) / store.scale
+  contextMenu.value = {
+    show: true,
+    x: e.clientX,
+    y: e.clientY,
+    canvasX: Math.max(0, Math.min(canvasX, store.canvasWidth)),
+    canvasY: Math.max(0, Math.min(canvasY, store.canvasHeight))
+  }
   e.preventDefault()
+  e.stopPropagation()
 }
 
 async function ctxCopy() {
-  closeContextMenu()
+  handleCloseContextMenu()
   const r = await store.copyWidgetsToClipboard()
   if (r && r.ok) {
     const suffix = r.fallback ? '（兼容模式）' : ''
@@ -111,7 +148,7 @@ async function ctxCopy() {
 }
 
 async function ctxCopyPage() {
-  closeContextMenu()
+  handleCloseContextMenu()
   const r = await store.copyPageToClipboard()
   if (r && r.ok) {
     const suffix = r.fallback ? '（兼容模式）' : ''
@@ -123,18 +160,23 @@ async function ctxCopyPage() {
 
 async function ctxPaste() {
   const { canvasX, canvasY } = contextMenu.value
-  closeContextMenu()
+  handleCloseContextMenu()
+  if (typeof canvasX !== 'number' || typeof canvasY !== 'number' || isNaN(canvasX) || isNaN(canvasY)) {
+    ElMessage.warning('粘贴位置无效，请重试')
+    return
+  }
   const r = await store.pasteFromClipboard(canvasX, canvasY)
   if (r && r.ok) {
     const kindLabel = r.kind === 'page' ? '页面组件' : '组件'
-    ElMessage.success(`已粘贴 ${r.count} 个${kindLabel} 到指定位置`)
+    const posLabel = `（位置 ${Math.round(canvasX)}, ${Math.round(canvasY)}）`
+    ElMessage.success(`已粘贴 ${r.count} 个${kindLabel} 到指定位置${posLabel}`)
   } else {
     ElMessage.warning(formatError(r ? r.reason : 'paste-error', r ? r.message : ''))
   }
 }
 
 function ctxDuplicate() {
-  closeContextMenu()
+  handleCloseContextMenu()
   const r = store.duplicateSelected()
   if (r && r.ok) {
     ElMessage.success(`已复制 ${r.count} 个组件`)
@@ -144,7 +186,7 @@ function ctxDuplicate() {
 }
 
 function ctxDelete() {
-  closeContextMenu()
+  handleCloseContextMenu()
   for (const id of [...store.selectedIds]) store.removeWidget(id)
 }
 
@@ -179,9 +221,11 @@ function onCanvasClick(e) {
 function onDrop(e) {
   const type = e.dataTransfer.getData('type')
   if (!type) return
-  const rect = e.currentTarget.getBoundingClientRect()
-  const x = (e.clientX - rect.left) / store.scale
-  const y = (e.clientY - rect.top) / store.scale
+  const stageEl = canvasStageRef.value || e.currentTarget
+  if (!stageEl) return
+  const rect = stageEl.getBoundingClientRect()
+  const x = Math.max(0, Math.min((e.clientX - rect.left) / store.scale, store.canvasWidth))
+  const y = Math.max(0, Math.min((e.clientY - rect.top) / store.scale, store.canvasHeight))
   addWidgetByType(type, x, y)
 }
 
@@ -221,23 +265,24 @@ const selectBoxStyle = computed(() => {
 
 function onStageMouseDown(e) {
   if (e.button !== 0) return
-  const rect = e.currentTarget.getBoundingClientRect()
-  const x = (e.clientX - rect.left) / store.scale
-  const y = (e.clientY - rect.top) / store.scale
+  const stageEl = canvasStageRef.value || e.currentTarget
+  if (!stageEl) return
+  const rect = stageEl.getBoundingClientRect()
+  const calcX = (clientX) => Math.max(0, Math.min((clientX - rect.left) / store.scale, store.canvasWidth))
+  const calcY = (clientY) => Math.max(0, Math.min((clientY - rect.top) / store.scale, store.canvasHeight))
+  const x = calcX(e.clientX)
+  const y = calcY(e.clientY)
   isSelecting.value = true
   selectStart.value = { x, y }
   selectEnd.value = { x, y }
 
   const onMove = (ev) => {
-    const nx = (ev.clientX - rect.left) / store.scale
-    const ny = (ev.clientY - rect.top) / store.scale
-    selectEnd.value = { x: nx, y: ny }
+    selectEnd.value = { x: calcX(ev.clientX), y: calcY(ev.clientY) }
   }
   const onUp = () => {
     isSelecting.value = false
     window.removeEventListener('mousemove', onMove)
     window.removeEventListener('mouseup', onUp)
-    // select widgets inside box
     const sx = Math.min(selectStart.value.x, selectEnd.value.x)
     const sy = Math.min(selectStart.value.y, selectEnd.value.y)
     const ex = Math.max(selectStart.value.x, selectEnd.value.x)
