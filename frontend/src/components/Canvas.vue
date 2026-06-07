@@ -1,11 +1,12 @@
 <template>
-  <div class="canvas-wrap" @wheel.prevent="handleWheel" @click.self="store.selectWidget(null)">
+  <div class="canvas-wrap" @wheel.prevent="handleWheel" @click.self="onCanvasClick">
     <div
       class="canvas-stage"
       :style="stageStyle"
       @dragover.prevent
       @drop="onDrop"
       @mousedown.self="onStageMouseDown"
+      @contextmenu.prevent="onCanvasContextMenu"
     >
       <div
         class="canvas-inner"
@@ -28,15 +29,99 @@
     <div class="canvas-info">
       {{ store.canvasWidth }} × {{ store.canvasHeight }} px
     </div>
+    <teleport to="body">
+      <ul
+        v-show="contextMenu.show"
+        class="ctx-menu"
+        :style="{ left: contextMenu.x + 'px', top: contextMenu.y + 'px' }"
+        @contextmenu.prevent
+      >
+        <li @click="ctxCopy">复制组件到剪贴板</li>
+        <li @click="ctxCopyPage">复制整个页面到剪贴板</li>
+        <li @click="ctxPaste">在此处粘贴</li>
+        <li class="separator" />
+        <li @click="ctxDuplicate">复制</li>
+        <li @click="ctxDelete">删除</li>
+      </ul>
+    </teleport>
   </div>
 </template>
 
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, inject, onBeforeUnmount, onMounted } from 'vue'
 import { useEditorStore } from '../stores/editor.js'
 import WidgetRenderer from './WidgetRenderer.vue'
+import { ElMessage } from 'element-plus'
 
 const store = useEditorStore()
+const pendingPasteAt = inject('pendingPasteAt', ref(null))
+
+const contextMenu = ref({ show: false, x: 0, y: 0, canvasX: 0, canvasY: 0 })
+
+function closeContextMenu() {
+  contextMenu.value.show = false
+}
+
+onMounted(() => {
+  window.addEventListener('click', closeContextMenu)
+  window.addEventListener('scroll', closeContextMenu, true)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('click', closeContextMenu)
+  window.removeEventListener('scroll', closeContextMenu, true)
+})
+
+function onCanvasContextMenu(e) {
+  const rect = e.currentTarget.querySelector('.canvas-inner').getBoundingClientRect()
+  const stage = e.currentTarget.querySelector('.canvas-stage')
+  const stageRect = stage.getBoundingClientRect()
+  const x = (e.clientX - stageRect.left) / store.scale
+  const y = (e.clientY - stageRect.top) / store.scale
+  contextMenu.value = { show: true, x: e.clientX, y: e.clientY, canvasX: x, canvasY: y }
+  e.preventDefault()
+}
+
+async function ctxCopy() {
+  closeContextMenu()
+  if (!store.selectedIds.length) {
+    ElMessage.warning('请先选择组件')
+    return
+  }
+  const ok = await store.copyWidgetsToClipboard()
+  if (ok) ElMessage.success(`已复制 ${store.selectedIds.length} 个组件到剪贴板`)
+}
+
+async function ctxCopyPage() {
+  closeContextMenu()
+  if (!store.widgets.length) return
+  await store.copyPageToClipboard()
+  ElMessage.success(`已复制页面（${store.widgets.length} 个组件）到剪贴板`)
+}
+
+async function ctxPaste() {
+  const { canvasX, canvasY } = contextMenu.value
+  closeContextMenu()
+  const result = await store.pasteFromClipboard(canvasX, canvasY)
+  if (result.ok) {
+    ElMessage.success(`已粘贴 ${result.count} 个${result.kind === 'page' ? '页面组件' : '组件'}`)
+  } else {
+    if (result.reason === 'clipboard-empty') {
+      ElMessage.warning('剪贴板中没有可粘贴的 DataV 内容')
+    } else {
+      ElMessage.error('粘贴失败：' + result.reason)
+    }
+  }
+}
+
+function ctxDuplicate() {
+  closeContextMenu()
+  store.duplicateSelected()
+}
+
+function ctxDelete() {
+  closeContextMenu()
+  for (const id of [...store.selectedIds]) store.removeWidget(id)
+}
 
 const stageStyle = computed(() => ({
   transform: `scale(${store.scale})`,
@@ -59,6 +144,11 @@ function handleWheel(e) {
     s = Math.max(0.25, Math.min(1.5, s))
     store.scale = Math.round(s * 100) / 100
   }
+}
+
+function onCanvasClick(e) {
+  store.selectWidget(null)
+  if (pendingPasteAt.value) pendingPasteAt.value = null
 }
 
 function onDrop(e) {
@@ -177,5 +267,42 @@ function onStageMouseDown(e) {
   right: 12px;
   font-size: 11px;
   color: #556677;
+}
+</style>
+
+<style>
+.ctx-menu {
+  position: fixed;
+  z-index: 99999;
+  list-style: none;
+  margin: 0;
+  padding: 4px 0;
+  background: #1e2c3c;
+  border: 1px solid #2a3b4d;
+  border-radius: 4px;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.5);
+  min-width: 200px;
+  font-size: 13px;
+  color: #e0e0e0;
+}
+.ctx-menu li {
+  padding: 8px 16px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s;
+}
+.ctx-menu li:hover {
+  background: #2a3b4d;
+  color: #409eff;
+}
+.ctx-menu li.separator {
+  height: 1px;
+  padding: 0;
+  margin: 4px 0;
+  background: #2a3b4d;
+  cursor: default;
+}
+.ctx-menu li.separator:hover {
+  background: #2a3b4d;
 }
 </style>

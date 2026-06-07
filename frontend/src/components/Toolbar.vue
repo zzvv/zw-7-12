@@ -16,6 +16,15 @@
       <el-button size="small" @click="copyWidget" :disabled="store.selectedIds.length === 0">
         <el-icon><CopyDocument /></el-icon> 复制
       </el-button>
+      <el-button size="small" @click="copyToClipboard" :disabled="store.selectedIds.length === 0">
+        <el-icon><Upload /></el-icon> 复制到剪贴板
+      </el-button>
+      <el-button size="small" @click="copyPageToClipboard" :disabled="store.widgets.length === 0">
+        <el-icon><Download /></el-icon> 复制页面
+      </el-button>
+      <el-button size="small" type="primary" @click="pasteFromClipboard">
+        <el-icon><View /></el-icon> 粘贴
+      </el-button>
       <el-button size="small" @click="deleteWidget" :disabled="store.selectedIds.length === 0">
         <el-icon><Delete /></el-icon> 删除
       </el-button>
@@ -64,14 +73,34 @@ const canUndo = computed(() => store.historyIndex > 0)
 const canRedo = computed(() => store.historyIndex < store.history.length - 1)
 
 function copyWidget() {
-  for (const id of store.selectedIds) {
-    const w = store.widgets.find(i => i.id === id)
-    if (w) {
-      store.addWidget(w.type, w.x + 20, w.y + 20, {
-        width: w.width,
-        height: w.height,
-        props: JSON.parse(JSON.stringify(w.props))
-      })
+  store.duplicateSelected()
+}
+
+async function copyToClipboard() {
+  const ok = await store.copyWidgetsToClipboard()
+  if (ok) {
+    ElMessage.success(`已复制 ${store.selectedIds.length} 个组件到剪贴板`)
+  } else {
+    ElMessage.warning('请先选择组件')
+  }
+}
+
+async function copyPageToClipboard() {
+  const ok = await store.copyPageToClipboard()
+  if (ok) {
+    ElMessage.success(`已复制页面（${store.widgets.length} 个组件）到剪贴板`)
+  }
+}
+
+async function pasteFromClipboard() {
+  const result = await store.pasteFromClipboard()
+  if (result.ok) {
+    ElMessage.success(`已粘贴 ${result.count} 个${result.kind === 'page' ? '页面组件' : '组件'}`)
+  } else {
+    if (result.reason === 'clipboard-empty') {
+      ElMessage.warning('剪贴板中没有可粘贴的 DataV 内容')
+    } else {
+      ElMessage.error('粘贴失败：' + result.reason)
     }
   }
 }
