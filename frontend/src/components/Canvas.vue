@@ -71,8 +71,26 @@ onBeforeUnmount(() => {
   window.removeEventListener('scroll', closeContextMenu, true)
 })
 
+function formatError(reason, message) {
+  const map = {
+    'no-selection': '请先选择要复制的组件',
+    'empty-page': '当前页面没有组件可复制',
+    'copy-error': message ? '复制失败：' + message : '复制失败，请重试',
+    'clipboard-empty': '剪贴板中没有可粘贴的内容',
+    'invalid-format': '剪贴板内容不是有效的 DataV 组件或页面数据',
+    'unknown-kind': '剪贴板内容类型不支持，请重新复制',
+    'empty-widgets': '剪贴板中的组件数据为空',
+    'invalid-page': '剪贴板中的页面数据无效',
+    'migrate-failed': '数据转换失败，可能是版本不兼容',
+    'paste-error': message ? '粘贴失败：' + message : '粘贴失败，请重试',
+    'paste-widgets-error': message ? '粘贴组件失败：' + message : '粘贴组件失败，请重试',
+    'paste-page-error': message ? '粘贴页面失败：' + message : '粘贴页面失败，请重试',
+    'duplicate-error': message ? '复制失败：' + message : '复制失败，请重试'
+  }
+  return map[reason] || '操作失败' + (message ? '：' + message : '')
+}
+
 function onCanvasContextMenu(e) {
-  const rect = e.currentTarget.querySelector('.canvas-inner').getBoundingClientRect()
   const stage = e.currentTarget.querySelector('.canvas-stage')
   const stageRect = stage.getBoundingClientRect()
   const x = (e.clientX - stageRect.left) / store.scale
@@ -83,39 +101,46 @@ function onCanvasContextMenu(e) {
 
 async function ctxCopy() {
   closeContextMenu()
-  if (!store.selectedIds.length) {
-    ElMessage.warning('请先选择组件')
-    return
+  const r = await store.copyWidgetsToClipboard()
+  if (r && r.ok) {
+    const suffix = r.fallback ? '（兼容模式）' : ''
+    ElMessage.success(`已复制 ${r.count} 个组件到剪贴板${suffix}`)
+  } else {
+    ElMessage.warning(formatError(r ? r.reason : 'copy-error', r ? r.message : ''))
   }
-  const ok = await store.copyWidgetsToClipboard()
-  if (ok) ElMessage.success(`已复制 ${store.selectedIds.length} 个组件到剪贴板`)
 }
 
 async function ctxCopyPage() {
   closeContextMenu()
-  if (!store.widgets.length) return
-  await store.copyPageToClipboard()
-  ElMessage.success(`已复制页面（${store.widgets.length} 个组件）到剪贴板`)
+  const r = await store.copyPageToClipboard()
+  if (r && r.ok) {
+    const suffix = r.fallback ? '（兼容模式）' : ''
+    ElMessage.success(`已复制页面（${r.count} 个组件）到剪贴板${suffix}`)
+  } else {
+    ElMessage.warning(formatError(r ? r.reason : 'copy-error', r ? r.message : ''))
+  }
 }
 
 async function ctxPaste() {
   const { canvasX, canvasY } = contextMenu.value
   closeContextMenu()
-  const result = await store.pasteFromClipboard(canvasX, canvasY)
-  if (result.ok) {
-    ElMessage.success(`已粘贴 ${result.count} 个${result.kind === 'page' ? '页面组件' : '组件'}`)
+  const r = await store.pasteFromClipboard(canvasX, canvasY)
+  if (r && r.ok) {
+    const kindLabel = r.kind === 'page' ? '页面组件' : '组件'
+    ElMessage.success(`已粘贴 ${r.count} 个${kindLabel} 到指定位置`)
   } else {
-    if (result.reason === 'clipboard-empty') {
-      ElMessage.warning('剪贴板中没有可粘贴的 DataV 内容')
-    } else {
-      ElMessage.error('粘贴失败：' + result.reason)
-    }
+    ElMessage.warning(formatError(r ? r.reason : 'paste-error', r ? r.message : ''))
   }
 }
 
 function ctxDuplicate() {
   closeContextMenu()
-  store.duplicateSelected()
+  const r = store.duplicateSelected()
+  if (r && r.ok) {
+    ElMessage.success(`已复制 ${r.count} 个组件`)
+  } else if (r) {
+    ElMessage.warning(formatError(r.reason, r.message))
+  }
 }
 
 function ctxDelete() {

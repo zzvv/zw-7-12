@@ -3,9 +3,28 @@ import { ref, computed } from 'vue'
 
 const CLIPBOARD_MIME = 'application/x-datav-clipboard'
 const CLIPBOARD_VERSION = 1
+const PASTE_OFFSET_STEP = 24
+const PASTE_OFFSET_MAX_ATTEMPTS = 50
 
 function genId() {
   return 'w_' + Date.now() + '_' + Math.floor(Math.random() * 1000)
+}
+
+function deepClone(obj) {
+  if (obj === null || obj === undefined) return obj
+  if (typeof obj !== 'object') return obj
+  if (obj instanceof Date) return new Date(obj.getTime())
+  if (obj instanceof RegExp) return new RegExp(obj.source, obj.flags)
+  if (Array.isArray(obj)) {
+    const arr = []
+    for (let i = 0; i < obj.length; i++) arr.push(deepClone(obj[i]))
+    return arr
+  }
+  const out = {}
+  for (const key of Object.keys(obj)) {
+    out[key] = deepClone(obj[key])
+  }
+  return out
 }
 
 function buildClipboardPayload(kind, data) {
@@ -28,10 +47,48 @@ function parseClipboardPayload(text) {
   }
 }
 
+function rectsOverlap(a, b, padding = 4) {
+  return !(
+    a.x + a.width + padding <= b.x ||
+    b.x + b.width + padding <= a.x ||
+    a.y + a.height + padding <= b.y ||
+    b.y + b.height + padding <= a.y
+  )
+}
+
+function anyOverlap(migratedList, existingList, dx, dy) {
+  for (const m of migratedList) {
+    const mr = { x: m.x + dx, y: m.y + dy, width: m.width, height: m.height }
+    for (const e of existingList) {
+      if (rectsOverlap(mr, e)) return true
+    }
+  }
+  return false
+}
+
+function findNonOverlapOffset(migratedList, existingList, baseDx, baseDy) {
+  if (!existingList.length) return { dx: baseDx, dy: baseDy }
+  let attempts = 0
+  let dx = baseDx
+  let dy = baseDy
+  while (anyOverlap(migratedList, existingList, dx, dy) && attempts < PASTE_OFFSET_MAX_ATTEMPTS) {
+    attempts++
+    dx += PASTE_OFFSET_STEP
+    dy += PASTE_OFFSET_STEP
+  }
+  return { dx, dy }
+}
+
 function migrateWidget(w, fromVersion) {
+  if (!w || typeof w !== 'object') {
+    return {
+      id: genId(), type: 'rect', x: 50, y: 50, width: 100, height: 100,
+      rotate: 0, zIndex: 0, visible: true, locked: false, props: {}
+    }
+  }
   const migrated = {
     id: genId(),
-    type: w.type || 'rect',
+    type: typeof w.type === 'string' && w.type.length > 0 ? w.type : 'rect',
     x: typeof w.x === 'number' ? w.x : 50,
     y: typeof w.y === 'number' ? w.y : 50,
     width: typeof w.width === 'number' && w.width > 0 ? w.width : 100,
@@ -40,7 +97,7 @@ function migrateWidget(w, fromVersion) {
     zIndex: 0,
     visible: w.visible !== false,
     locked: w.locked === true,
-    props: w.props && typeof w.props === 'object' ? JSON.parse(JSON.stringify(w.props)) : {}
+    props: w.props && typeof w.props === 'object' ? deepClone(w.props) : {}
   }
   return migrated
 }
@@ -176,39 +233,9 @@ export const useEditorStore = defineStore('editor', () => {
 
   function copyWidgetsToClipboard() {
     const selected = selectedWidgets.value
-    if (!selected.length) return Promise.resolve(false)
-    const widgetList = selected.map(w => ({
-      type: w.type,
-      x: w.x,
-      y: w.y,
-      width: w.width,
-      height: w.height,
-      rotate: w.rotate,
-      visible: w.visible,
-      locked: w.locked,
-      props: JSON.parse(JSON.stringify(w.props))
-    }))
-    const payload = buildClipboardPayload('widgets', widgetList)
-    if (navigator.clipboard && window.ClipboardItem) {
-      return navigator.clipboard.write([
-        new window.ClipboardItem({
-          'text/plain': new Blob([payload], { type: 'text/plain' }),
-          [CLIPBOARD_MIME]: new Blob([payload], { type: CLIPBOARD_MIME })
-        })
-      ]).then(() => true).catch(() => {
-        fallbackCopy(payload)
-        return true
-      })
-    }
-    fallbackCopy(payload)
-    return Promise.resolve(true)
-  }
-
-  function copyPageToClipboard() {
-    const pageData = {
-      canvasWidth: canvasWidth.value,
-      canvasHeight: canvasHeight.value,
-      widgets: widgets.value.map(w => ({
+    if (!selected.length) return Promise.resolve({ ok: false, reason: 'no-selection' })
+    try {
+      const widgetList = selected.map(w => ({
         type: w.type,
         x: w.x,
         y: w.y,
@@ -217,23 +244,78 @@ export const useEditorStore = defineStore('editor', () => {
         rotate: w.rotate,
         visible: w.visible,
         locked: w.locked,
-        props: JSON.parse(JSON.stringify(w.props))
+        props: deepClone(w.props)
       }))
+      const payload = buildClipboardPayload('widgets', widgetList)
+      const doCopy = () => {
+        try {
+          fallbackCopy(payload)
+          return true
+        } catch (e) {
+          return false
+        }
+      }
+      if (navigator.clipboard && window.ClipboardItem) {
+        return navigator.clipboard.write([
+          new window.ClipboardItem({
+            'text/plain': new Blob([payload], { type: 'text/plain' }),
+            [CLIPBOARD_MIME]: new Blob([payload], { type: CLIPBOARD_MIME })
+          })
+        ]).then(() => ({ ok: true, count: widgetList.length })).catch(() => ({
+          ok: doCopy(),
+          count: widgetList.length,
+          fallback: true
+        }))
+      }
+      return Promise.resolve({ ok: doCopy(), count: widgetList.length, fallback: true })
+    } catch (e) {
+      return Promise.resolve({ ok: false, reason: 'copy-error', message: e.message })
     }
-    const payload = buildClipboardPayload('page', pageData)
-    if (navigator.clipboard && window.ClipboardItem) {
-      return navigator.clipboard.write([
-        new window.ClipboardItem({
-          'text/plain': new Blob([payload], { type: 'text/plain' }),
-          [CLIPBOARD_MIME]: new Blob([payload], { type: CLIPBOARD_MIME })
-        })
-      ]).then(() => true).catch(() => {
-        fallbackCopy(payload)
-        return true
-      })
+  }
+
+  function copyPageToClipboard() {
+    if (!widgets.value.length) return Promise.resolve({ ok: false, reason: 'empty-page' })
+    try {
+      const pageData = {
+        canvasWidth: canvasWidth.value,
+        canvasHeight: canvasHeight.value,
+        widgets: widgets.value.map(w => ({
+          type: w.type,
+          x: w.x,
+          y: w.y,
+          width: w.width,
+          height: w.height,
+          rotate: w.rotate,
+          visible: w.visible,
+          locked: w.locked,
+          props: deepClone(w.props)
+        }))
+      }
+      const payload = buildClipboardPayload('page', pageData)
+      const doCopy = () => {
+        try {
+          fallbackCopy(payload)
+          return true
+        } catch (e) {
+          return false
+        }
+      }
+      if (navigator.clipboard && window.ClipboardItem) {
+        return navigator.clipboard.write([
+          new window.ClipboardItem({
+            'text/plain': new Blob([payload], { type: 'text/plain' }),
+            [CLIPBOARD_MIME]: new Blob([payload], { type: CLIPBOARD_MIME })
+          })
+        ]).then(() => ({ ok: true, count: pageData.widgets.length })).catch(() => ({
+          ok: doCopy(),
+          count: pageData.widgets.length,
+          fallback: true
+        }))
+      }
+      return Promise.resolve({ ok: doCopy(), count: pageData.widgets.length, fallback: true })
+    } catch (e) {
+      return Promise.resolve({ ok: false, reason: 'copy-error', message: e.message })
     }
-    fallbackCopy(payload)
-    return Promise.resolve(true)
   }
 
   function fallbackCopy(text) {
@@ -257,97 +339,160 @@ export const useEditorStore = defineStore('editor', () => {
   }
 
   async function pasteFromClipboard(targetX, targetY) {
-    const text = await readClipboardText()
-    const payload = parseClipboardPayload(text)
-    if (!payload) return { ok: false, reason: 'clipboard-empty' }
-    if (payload.kind === 'widgets') {
-      return pasteWidgets(payload.data, payload.version, targetX, targetY)
-    } else if (payload.kind === 'page') {
-      return pastePage(payload.data, payload.version, targetX, targetY)
+    try {
+      const text = await readClipboardText()
+      if (!text || !text.length) return { ok: false, reason: 'clipboard-empty' }
+      const payload = parseClipboardPayload(text)
+      if (!payload) return { ok: false, reason: 'invalid-format' }
+      if (payload.kind === 'widgets') {
+        return pasteWidgets(payload.data, payload.version, targetX, targetY)
+      } else if (payload.kind === 'page') {
+        return pastePage(payload.data, payload.version, targetX, targetY)
+      }
+      return { ok: false, reason: 'unknown-kind', kind: payload.kind }
+    } catch (e) {
+      return { ok: false, reason: 'paste-error', message: e.message }
     }
-    return { ok: false, reason: 'unknown-kind' }
   }
 
   function pasteWidgets(sourceList, fromVersion, targetX, targetY) {
     if (!Array.isArray(sourceList) || !sourceList.length) {
       return { ok: false, reason: 'empty-widgets' }
     }
-    snapshot()
-    const migrated = sourceList.map(w => migrateWidget(w, fromVersion))
-    const minX = Math.min(...migrated.map(w => w.x))
-    const minY = Math.min(...migrated.map(w => w.y))
-    let offsetX, offsetY
-    if (typeof targetX === 'number' && typeof targetY === 'number') {
-      offsetX = targetX - minX
-      offsetY = targetY - minY
-    } else {
-      pasteOffsetCounter.value++
-      const step = 20
-      offsetX = step * pasteOffsetCounter.value
-      offsetY = step * pasteOffsetCounter.value
+    try {
+      snapshot()
+      const migrated = sourceList.map(w => migrateWidget(w, fromVersion)).filter(Boolean)
+      if (!migrated.length) return { ok: false, reason: 'migrate-failed' }
+
+      const existingRects = widgets.value.map(w => ({
+        x: w.x, y: w.y, width: w.width, height: w.height
+      }))
+
+      let offsetX, offsetY
+      if (typeof targetX === 'number' && typeof targetY === 'number') {
+        const minX = Math.min(...migrated.map(w => w.x))
+        const minY = Math.min(...migrated.map(w => w.y))
+        const baseDx = targetX - minX
+        const baseDy = targetY - minY
+        const adjusted = findNonOverlapOffset(migrated, existingRects, baseDx, baseDy)
+        offsetX = adjusted.dx
+        offsetY = adjusted.dy
+      } else {
+        pasteOffsetCounter.value++
+        const step = PASTE_OFFSET_STEP
+        const baseDx = step * pasteOffsetCounter.value
+        const baseDy = step * pasteOffsetCounter.value
+        const adjusted = findNonOverlapOffset(migrated, existingRects, baseDx, baseDy)
+        offsetX = adjusted.dx
+        offsetY = adjusted.dy
+      }
+
+      let currentZ = maxZIndex.value
+      const newIds = []
+      for (const w of migrated) {
+        w.x += offsetX
+        w.y += offsetY
+        currentZ++
+        w.zIndex = currentZ
+        widgets.value.push(w)
+        newIds.push(w.id)
+      }
+      selectedIds.value = newIds
+      return { ok: true, count: migrated.length, kind: 'widgets', offset: { dx: offsetX, dy: offsetY } }
+    } catch (e) {
+      return { ok: false, reason: 'paste-widgets-error', message: e.message }
     }
-    let currentZ = maxZIndex.value
-    const newIds = []
-    for (const w of migrated) {
-      w.x += offsetX
-      w.y += offsetY
-      currentZ++
-      w.zIndex = currentZ
-      widgets.value.push(w)
-      newIds.push(w.id)
-    }
-    selectedIds.value = newIds
-    return { ok: true, count: migrated.length, kind: 'widgets' }
   }
 
   function pastePage(pageData, fromVersion, targetX, targetY) {
     if (!pageData || !Array.isArray(pageData.widgets)) {
       return { ok: false, reason: 'invalid-page' }
     }
-    snapshot()
-    if (pageData.canvasWidth) canvasWidth.value = pageData.canvasWidth
-    if (pageData.canvasHeight) canvasHeight.value = pageData.canvasHeight
-    const migrated = pageData.widgets.map(w => migrateWidget(w, fromVersion))
-    if (typeof targetX === 'number' && typeof targetY === 'number') {
-      const minX = Math.min(...migrated.map(w => w.x))
-      const minY = Math.min(...migrated.map(w => w.y))
-      for (const w of migrated) {
-        w.x = w.x - minX + targetX
-        w.y = w.y - minY + targetY
+    try {
+      snapshot()
+      const hadWidgets = widgets.value.length > 0
+      if (pageData.canvasWidth) canvasWidth.value = pageData.canvasWidth
+      if (pageData.canvasHeight) canvasHeight.value = pageData.canvasHeight
+      const migrated = pageData.widgets.map(w => migrateWidget(w, fromVersion)).filter(Boolean)
+      if (!migrated.length) return { ok: false, reason: 'migrate-failed' }
+
+      const existingRects = widgets.value.map(w => ({
+        x: w.x, y: w.y, width: w.width, height: w.height
+      }))
+
+      if (typeof targetX === 'number' && typeof targetY === 'number') {
+        const minX = Math.min(...migrated.map(w => w.x))
+        const minY = Math.min(...migrated.map(w => w.y))
+        const baseDx = targetX - minX
+        const baseDy = targetY - minY
+        const adjusted = findNonOverlapOffset(migrated, existingRects, baseDx, baseDy)
+        for (const w of migrated) {
+          w.x += adjusted.dx
+          w.y += adjusted.dy
+        }
+      } else if (hadWidgets) {
+        pasteOffsetCounter.value++
+        const step = PASTE_OFFSET_STEP
+        const baseDx = step * pasteOffsetCounter.value
+        const baseDy = step * pasteOffsetCounter.value
+        const adjusted = findNonOverlapOffset(migrated, existingRects, baseDx, baseDy)
+        for (const w of migrated) {
+          w.x += adjusted.dx
+          w.y += adjusted.dy
+        }
       }
+
+      let currentZ = maxZIndex.value
+      const newIds = []
+      for (const w of migrated) {
+        currentZ++
+        w.zIndex = currentZ
+        widgets.value.push(w)
+        newIds.push(w.id)
+      }
+      selectedIds.value = newIds
+      if (!hadWidgets) pasteOffsetCounter.value = 0
+      return { ok: true, count: migrated.length, kind: 'page', replacedCanvas: !hadWidgets }
+    } catch (e) {
+      return { ok: false, reason: 'paste-page-error', message: e.message }
     }
-    let currentZ = maxZIndex.value
-    const newIds = []
-    for (const w of migrated) {
-      currentZ++
-      w.zIndex = currentZ
-      widgets.value.push(w)
-      newIds.push(w.id)
-    }
-    selectedIds.value = newIds
-    pasteOffsetCounter.value = 0
-    return { ok: true, count: migrated.length, kind: 'page' }
   }
 
   function duplicateSelected() {
-    if (!selectedWidgets.value.length) return
-    snapshot()
-    pasteOffsetCounter.value++
-    const step = 20
-    const offsetX = step * pasteOffsetCounter.value
-    const offsetY = step * pasteOffsetCounter.value
-    let currentZ = maxZIndex.value
-    const newIds = []
-    for (const w of selectedWidgets.value) {
-      const nw = migrateWidget(w, CLIPBOARD_VERSION)
-      nw.x = w.x + offsetX
-      nw.y = w.y + offsetY
-      currentZ++
-      nw.zIndex = currentZ
-      widgets.value.push(nw)
-      newIds.push(nw.id)
+    if (!selectedWidgets.value.length) return { ok: false, reason: 'no-selection' }
+    try {
+      snapshot()
+      const sourceWidgets = selectedWidgets.value.map(w => deepClone(w))
+      const migrated = sourceWidgets.map(w => migrateWidget(w, CLIPBOARD_VERSION)).filter(Boolean)
+      if (!migrated.length) return { ok: false, reason: 'migrate-failed' }
+
+      const existingRects = widgets.value.map(w => ({
+        x: w.x, y: w.y, width: w.width, height: w.height
+      }))
+
+      pasteOffsetCounter.value++
+      const step = PASTE_OFFSET_STEP
+      const baseDx = step * pasteOffsetCounter.value
+      const baseDy = step * pasteOffsetCounter.value
+      const adjusted = findNonOverlapOffset(migrated, existingRects, baseDx, baseDy)
+
+      let currentZ = maxZIndex.value
+      const newIds = []
+      for (let i = 0; i < migrated.length; i++) {
+        const nw = migrated[i]
+        const orig = selectedWidgets.value[i]
+        nw.x = orig.x + adjusted.dx
+        nw.y = orig.y + adjusted.dy
+        currentZ++
+        nw.zIndex = currentZ
+        widgets.value.push(nw)
+        newIds.push(nw.id)
+      }
+      selectedIds.value = newIds
+      return { ok: true, count: migrated.length }
+    } catch (e) {
+      return { ok: false, reason: 'duplicate-error', message: e.message }
     }
-    selectedIds.value = newIds
   }
 
   // init snapshot
